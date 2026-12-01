@@ -174,10 +174,158 @@ function toast(t) { const el = $('toast'); el.textContent = t; el.classList.add(
 function save() { store.set('list', list); renderBar(); }
 
 async function api(params) {
+  // 極速模式：商品資料已存在手機裡 → 搜尋、更新價格都在手機上算，不用等伺服器
+  if (CAT && params.action === 'search') return catSearch(params.q);
+  if (CAT && params.action === 'prices') return catPrices(String(params.ids).split(','));
   const r = await fetch(gas + '?' + new URLSearchParams(params));
   const j = await r.json();
   if (!j.ok) throw new Error(j.error || '讀取失敗');
   return j;
+}
+
+/* ===== 極速搜尋：整份商品資料庫下載到手機（IndexedDB），之後搜尋瞬間出結果 ===== */
+let CAT = null;                       // { ver, rows:[[id,name,price,pack,base,unit]], low:[小寫品名], byId }
+function idb(mode, fn) {
+  return new Promise((ok, no) => {
+    try {
+      const rq = indexedDB.open('ufj', 1);
+      rq.onupgradeneeded = () => rq.result.createObjectStore('kv');
+      rq.onerror = () => no(rq.error);
+      rq.onsuccess = () => {
+        const tx = rq.result.transaction('kv', mode), st = tx.objectStore('kv');
+        const r = fn(st); tx.oncomplete = () => ok(r && r.result); tx.onerror = () => no(tx.error);
+      };
+    } catch (e) { no(e); }
+  });
+}
+function catUse(d) {
+  if (!d || !d.rows || !d.rows.length) return;
+  const byId = {};
+  d.rows.forEach((r, i) => { byId[r[0]] = i; });
+  CAT = { ver: d.ver, rows: d.rows, low: d.rows.map(r => r[1].toLowerCase()), byId };
+}
+async function catInit() {
+  if (!CATALOG_MODE) return;
+  try { catUse(await idb('readonly', st => st.get('cat'))); } catch (e) {}
+  try {
+    const v = await (await fetch(gas + '?action=catver')).json();
+    if (!v.ok || (CAT && CAT.ver === v.ver)) return;
+    const d = await (await fetch(gas + '?action=catall')).json();
+    if (!d.ok) return;
+    catUse(d);
+    Object.keys(sessionStorage).forEach(k => { if (k.startsWith('sr:')) sessionStorage.removeItem(k); });
+    try { await idb('readwrite', st => st.put({ ver: d.ver, rows: d.rows }, 'cat')); } catch (e) {}
+  } catch (e) {}
+}
+function catItem(r) {
+  return { id: r[0], name: r[1], price: r[2], pack: r[3], base: r[4], unit: r[5], list: null, img: '', url: '', promo: '', excluded: false };
+}
+function catSearch(q) {
+  q = String(q).trim();
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const isCode = /^\d{6,}$/.test(q);
+  const items = [];
+  for (let i = 0; i < CAT.rows.length; i++) {
+    const r = CAT.rows[i];
+    if (isCode) { if (String(r[0]).indexOf(q) < 0) continue; }
+    else {
+      if (/^2\d{12}$/.test(r[0])) continue;                   // 店內碼不給客人看
+      const n = CAT.low[i]; let ok = true;
+      for (const w of words) if (n.indexOf(w) < 0) { ok = false; break; }
+      if (!ok) continue;
+    }
+    items.push(catItem(r));
+  }
+  return catFinish(items, words[0] || '', q);
+}
+function catFinish(items, w0, q, limit) {
+  // 同一個商品有「單入、組、箱」→ 只顯示組和箱；否則顯示單入和組
+  const packs = {};
+  items.forEach(it => { if (it.base && it.pack > 1) (packs[it.base] = packs[it.base] || {})[it.pack] = 1; });
+  const shown = items.filter(it => !(it.pack === 1 && it.base && packs[it.base] && Object.keys(packs[it.base]).length >= 2));
+  // 品名開頭就符合的排前面；同一個商品排在一起，組在前、箱在後
+  const score = it => (it.name.toLowerCase().startsWith(w0) ? 0 : 1);
+  const order = {};
+  shown.forEach((it, i) => { const k = it.base || it.id; if (!(k in order)) order[k] = [score(it), i]; });
+  shown.sort((a, b) => { const A = order[a.base || a.id], B = order[b.base || b.id]; return (A[0] - B[0]) || (A[1] - B[1]) || (a.pack - b.pack); });
+  return { ok: true, q, source: 'catalog', count: shown.length, items: shown.slice(0, limit || 100) };
+}
+
+/* ===== 常用分類標籤（商品資料庫模式）：[標籤, 品名要有的字, 品名不能有的字, 品名還必須有的字] ===== */
+const CAT_TAGS = [
+  ['鮮乳', '鮮乳|鮮奶|保久乳|調味乳', '土司|蛋糕|銀絲|餅|棒|捲|糖|油|優酪|粉|布丁|冰|薄|麵|酥|卷|派', '\\d\\s*(ml|毫升|cc)'],
+  ['雞蛋', '雞蛋|洗選蛋|土雞蛋|鴨蛋|皮蛋|鹹蛋|紅殼|白殼|放牧蛋|好蛋|鮮蛋|非籠飼', '曲奇|豆奶|花|風味|口味|片|脆|輕食|沙琪瑪|捲|鬆餅|麵|干|糕|餅|酥|布丁|糖|沙拉|豆腐|醬|堡|飯|湯|粉|卷|酒|燒|油|蒸|糧|狗|貓|洋芋|瓜子|苦瓜|蝦|凍', ''],
+  ['泡麵', '碗麵|杯麵|袋麵|泡麵|速食麵|來一客|滿漢大餐|維力|科學麵|拉麵|炸醬麵|阿Q|統一麵|味味A|王子麵|肉燥麵|雞汁麵|排骨雞麵', '料理包|杯湯|炸醬罐|知育|造型|零食|洋芋|餅|糖', ''],
+  ['米', '白米|糙米|香米|越光米|梗|一等米|好米|特賞米|七星米|壽司米|胚芽米|米\\d', '飼料|糧|貓|狗|犬|米果|穀片|麩|粉|餅|醋|酒|麻糬|粥', 'kg'],
+  ['食用油', '沙拉油|葵花油|芥花油|橄欖油|調和油|花生油|苦茶油|玄米油|麻油|香油|大豆油|酪梨油', '洋芋|肉酥|罐|鮪魚|魚|雞|麵|餅|片|醬|風味|皂|乳液|精油|髮|身體|按摩|嬰兒油|唇', '(ml|l|公升)\\b'],
+  ['調味料', '醬油|烏醋|白醋|米酒|料理酒|味醂|蠔油|沙茶醬|食鹽|含碘鹽|胡椒鹽|精鹽|味精|雞粉|砂糖|二砂|冰糖|黑糖\\s*\\d|番茄醬|豆瓣醬', '餅|洋芋|麵|肉醬|豆干|雞蛋|鴨|鍋|仙貝|果|酥|海苔|貓|狗|糖果|軟糖|風味|冬瓜|薑|燕窩|禮盒', ''],
+  ['衛生紙', '衛生紙|廚房紙巾|面紙|擦手紙', '濕|女性|馬桶|吸油', ''],
+  ['洗衣清潔', '洗衣精|洗衣粉|洗衣球|洗衣膠囊|柔軟精|洗碗精|漂白水|地板清潔|浴廁|穩潔|魔術靈|小蘇打粉', '洗衣機槽|軟水用鹽', ''],
+  ['洗髮沐浴', '洗髮|沐浴|潤髮|洗手乳|香皂|肥皂', '乾洗髮|沐浴球|玩具|食器|洗滌|粉體|洗衣', ''],
+  ['牙膏牙刷', '牙膏|牙刷|漱口水|牙線', '', ''],
+  ['衛生棉', '衛生棉|護墊', '', ''],
+  ['尿布', '紙尿褲|拉拉褲|成人紙尿|看護墊|幫寶適|滿意寶寶|好奇.*褲|安親|來復易|復健褲', '濕', ''],
+  ['礦泉水', '礦泉水|離子水|純水|蒸餾水|海洋深層水|天然水|鹼性水', '濕巾|濕紙巾|化妝|噴霧', '(ml|l|公升)'],
+  ['飲料', '綠茶|紅茶|烏龍|麥茶|奶茶|青茶|冬瓜茶|茶裏王|咖啡|果汁|汽水|可樂|運動飲料|舒跑|寶礦力', '糖|餅|冰|糕|捲|豆|粉|包|機|濾|錠|棒|茶葉|禮盒', '(ml|毫升|cc|pet|罐|can|\\d+入)'],
+  ['豆漿優酪', '豆漿|優酪乳|優格|養樂多|多多|乳酸', '粉|餅|糖|冰|雪糕|錠|膠囊|乾|布丁|甜筒|乳清|icecream', ''],
+  ['水餃包子', '水餃|餛飩|湯圓|鍋貼|包子|饅頭|蔥油餅|抓餅|燒賣', '皮\\b|機|模|禮盒|旺仔|餅乾|小饅頭|醬|棉花糖|沾', ''],
+  ['罐頭醬菜', '罐頭|肉醬|麵筋|花瓜|脆瓜|玉米粒|豆腐乳|幼筍|蔭瓜|肉鬆|魚鬆|海苔醬', '貓|狗|犬|寵|主食罐|肉泥|雪糕|冰|餅|蛋捲|禮盒|口味|風味|脆|瓜子|烤|千層麵', ''],
+  ['餅乾零食', '餅乾|洋芋片|蘇打餅|蛋捲|乖乖|仙貝|米果|捲心酥|夾心酥', '冰淇淋|雪糕|醬|禮盒|衛生紙|濕巾|發財巾|磨砂|普渡|身體|棉棒', ''],
+  ['啤酒', '啤酒', '風味|口味|派對桶|酵母|杯|能量|乳清', ''],
+  ['寵物', '貓|狗|犬|寵物', '貓頭鷹|熱狗|狗骨頭餅乾|關東煮|天狗', '(糧|罐|砂|肉泥|零食|潔牙|飼料|主食|餐包|尿布墊|凍乾|肉乾)']
+].map(([label, any, not, need]) => ({ label, any: new RegExp(any, 'i'), not: not ? new RegExp(not, 'i') : null, need: need ? new RegExp(need, 'i') : null }));
+function catTag(label) {
+  const t = CAT_TAGS.find(x => x.label === label); if (!t) return null;
+  const items = [];
+  CAT.rows.forEach(r => {
+    const n = r[1];
+    if (/^2\d{12}$/.test(r[0]) || !t.any.test(n) || (t.not && t.not.test(n)) || (t.need && !t.need.test(n))) return;
+    items.push(catItem(r));
+  });
+  return catFinish(items, '', label, 200);
+}
+
+/* 我買過：記住客人加入清單的商品，下次一鍵找回來 */
+function histAdd(it) {
+  const h = store.get('hist', {});
+  const o = h[it.id] || { n: 0 };
+  h[it.id] = { n: o.n + 1, t: Date.now(), id: it.id, name: it.name, unit: it.unit, price: it.price, img: it.img || '', url: it.url || '', pack: it.pack, base: it.base };
+  const keys = Object.keys(h);
+  if (keys.length > 300) keys.sort((a, b) => h[a].t - h[b].t).slice(0, keys.length - 300).forEach(k => delete h[k]);
+  store.set('hist', h);
+}
+function histItems() {
+  const h = store.get('hist', {});
+  return Object.values(h).sort((a, b) => (b.n - a.n) || (b.t - a.t)).map(o => {
+    const i = CAT && CAT.byId[o.id];
+    return i != null ? catItem(CAT.rows[i]) : Object.assign({ list: null, promo: '', excluded: false }, o);
+  });
+}
+async function browseCat(label) {
+  setTab('search');
+  document.querySelectorAll('.tags button').forEach(b => b.classList.toggle('on', b.dataset.cat === label));
+  $('q').value = ''; rFilter = ''; window.scrollTo(0, 0);
+  if (label === '我買過') {
+    results = histItems();
+    resultInfo = results.length ? `您買過的商品共 ${results.length} 項（買越多次排越前面）` : '還沒有購買紀錄，加入清單的商品會自動記在這裡';
+    render(); return;
+  }
+  if (!CAT) {                       // 資料庫還在下載：先用伺服器搜第一個關鍵字
+    resultInfo = '載入中…'; results = []; render();
+    const first = CAT_TAGS.find(x => x.label === label).any.source.split('|')[0];
+    try { const j = await searchCached(first); results = j.items; resultInfo = ''; } catch (err) { resultInfo = '⚠ ' + esc(err.message); }
+    render(); return;
+  }
+  const j = catTag(label);
+  results = j.items;
+  resultInfo = j.count ? `${esc(label)}共 ${j.count} 項` + (j.count > 200 ? '（顯示前 200 項，可再輸入關鍵字縮小範圍）' : '') : `目前沒有${esc(label)}商品`;
+  results.forEach(it => { if (list[it.id]) updateFromFresh(list[it.id], it.price); });
+  render();
+}
+function catPrices(ids) {
+  const prices = {};
+  ids.forEach(id => { const i = CAT.byId[id]; if (i != null) prices[id] = { id, available: true, price: CAT.rows[i][2], promo: '' }; });
+  return { ok: true, updated: new Date().toISOString(), prices };
 }
 
 /* 搜尋（加速：同一個詞 20 分鐘內直接用手機裡的結果；打字停下來就先開始查） */
@@ -200,6 +348,7 @@ let typeTimer = null;
 $('q').addEventListener('input', () => {
   clearTimeout(typeTimer);
   const q = $('q').value.trim();
+  if (CAT) { if (q) typeTimer = setTimeout(() => $('sf').requestSubmit ? $('sf').requestSubmit() : $('sf').onsubmit(new Event('submit')), 250); return; }  // 邊打邊出結果
   if (q.length >= 2) typeTimer = setTimeout(() => searchCached(q).catch(() => {}), 700);
 });
 
@@ -249,6 +398,7 @@ async function browsePromo(type) {
 $('hotTags').style.display = 'contents';
 document.querySelector('.tags').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.cat) { browseCat(b.dataset.cat); return; }
   if (b.dataset.q) { $('q').value = b.dataset.q; $('sf').requestSubmit ? $('sf').requestSubmit() : $('sf').onsubmit(new Event('submit')); }
   else browsePromo(b.dataset.tag);
 });
@@ -257,7 +407,11 @@ function showHotTags(tags) {
 }
 // 線上購物維修期間：用賣場條碼單當資料庫（沒有照片、促銷）。恢復線上購物時改成 false
 const CATALOG_MODE = true;
-if (CATALOG_MODE) { document.querySelector('.tags').style.display = 'none'; $('catNotice').hidden = false; document.body.classList.add('noimg'); }
+catInit();
+if (CATALOG_MODE) {
+  document.querySelector('.tags').innerHTML = ['我買過'].concat(CAT_TAGS.map(t => t.label))
+    .map(l => `<button type="button" data-cat="${l}">${l === '我買過' ? '★ ' + l : l}</button>`).join('');
+ $('catNotice').hidden = false; document.body.classList.add('noimg'); }
 (function loadHotTags() {
   if (CATALOG_MODE) return;
   let c = null;
@@ -301,6 +455,7 @@ async function refreshPrices(silent) {
 function addItem(it, qty) {
   if (list[it.id]) list[it.id].qty += qty;
   else list[it.id] = { id: it.id, name: it.name, img: it.img, unit: it.unit, url: it.url, price: it.price, prev: null, qty, ts: Date.now(), noSub: !!pendingNoSub[it.id], promo: it.promo || '' };
+  histAdd(it);
   save(); render(); toast('已加入清單');
 }
 function setQty(id, q) { if (!list[id]) return; list[id].qty = Math.max(1, Math.min(99, q | 0 || 1)); save(); render(); }
