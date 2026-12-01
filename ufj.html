@@ -531,7 +531,7 @@ function card(it, inList) {
   return `<div class="item">
     <img src="${esc(it.img)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
     <div class="info">
-      <a class="name" href="${esc(it.url)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">${esc(it.name)}</a>
+      <div class="name">${esc(it.name)}</div>
       <div class="meta">${it.unit ? esc(it.unit) + '入・' : ''}${esc(it.id)}${it.unavailable ? '・<b style="color:var(--up)">查無／下架</b>' : ''}</div>
       ${inList && eanOk(it.id) ? `<span class="bc" data-a="bc" data-id="${esc(it.id)}">${eanSvg(it.id)}</span>` : ''}
       <div class="price"><b>${money(it.price)}</b>${it.list ? `<s>${money(it.list)}</s>` : ''}${it.promo ? `<span class="badge ${it.promo}">${PROMO[it.promo]}</span>` : ''}${chg}</div>
