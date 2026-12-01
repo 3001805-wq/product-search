@@ -332,13 +332,13 @@ function eanOk(c) {
   const sum = d.reverse().reduce((s, n, i) => s + n * (i % 2 === 0 ? 3 : 1), 0);
   return (10 - sum % 10) % 10 === last;
 }
-function eanSvg(c) {
+function eanBits(c) {
   const L = ['0001101','0011001','0010011','0111101','0100011','0110001','0101111','0111011','0110111','0001011'];
   const G = ['0100111','0110011','0011011','0100001','0011101','0111001','0000101','0010001','0001001','0010111'];
   const R = L.map(x => x.replace(/./g, b => b === '0' ? '1' : '0'));
   const P = ['LLLLLL','LLGLGG','LLGGLG','LLGGGL','LGLLGG','LGGLLG','LGGGLL','LGLGLG','LGLGGL','LGGLGL'];
   const d = String(c).split('').map(Number);
-  let bits, left, right;
+  let left, right;
   if (d.length === 13) {
     const par = P[d[0]];
     left = d.slice(1, 7).map((n, i) => (par[i] === 'L' ? L : G)[n]).join('');
@@ -347,7 +347,10 @@ function eanSvg(c) {
     left = d.slice(0, 4).map(n => L[n]).join('');
     right = d.slice(4).map(n => R[n]).join('');
   }
-  bits = '101' + left + '01010' + right + '101';
+  return '101' + left + '01010' + right + '101';
+}
+function eanSvg(c) {
+  const bits = eanBits(c);
   const q = 9, w = bits.length + q * 2, h = 60;
   let rects = '';
   for (let i = 0; i < bits.length; i++) if (bits[i] === '1') rects += `<rect x="${i + q}" y="0" width="1" height="${h}"/>`;
@@ -505,11 +508,13 @@ async function drawList() {
   const thumbs = await loadThumbs(items);
   const W = 1200, P = 48, TH = 76;
   const font = '"PingFang TC","Noto Sans TC","Microsoft JhengHei",sans-serif';
-  const cols = { thumb: P, name: P + TH + 18, note: 760, qty: 900, price: 1030, sub: W - P };
+  const cols = { thumb: P, name: P + TH + 18, note: 806, qty: 932, price: 1050, sub: W - P };
+  const BC = { x: 538, w: 192, mod: 2 };                  // 條碼位置：品名右邊、備註左邊（不加高列）
   const c = document.createElement('canvas'), ctx = c.getContext('2d');
   const rows = items.map(it => {
     ctx.font = `600 30px ${font}`;
-    const lines = wrapLines(ctx, it.name, cols.note - 70 - cols.name);
+    // 有國際條碼的商品，品名寬度讓出條碼的位置
+    const lines = wrapLines(ctx, it.name, (eanOk(it.id) ? BC.x - 12 : cols.note - 70) - cols.name);
     return { it, lines, h: Math.max(lines.length * 40 + 52, 104) };
   });
   const headerH = 300, tableHead = 64, footH = 150;
@@ -544,7 +549,7 @@ async function drawList() {
   ctx.fillStyle = '#495057'; ctx.font = `600 26px ${font}`;
   const mid = y + tableHead / 2;
   ctx.textAlign = 'left'; ctx.fillText('品名／編號', cols.name, mid);
-  ctx.textAlign = 'center'; ctx.fillText('備註', cols.note, mid);
+  ctx.textAlign = 'center'; ctx.fillText('條碼', BC.x + BC.w / 2, mid); ctx.fillText('備註', cols.note, mid);
   ctx.textAlign = 'right'; ctx.fillText('數量', cols.qty, mid); ctx.fillText('單價', cols.price, mid); ctx.fillText('小計', cols.sub, mid);
   y += tableHead;
 
@@ -568,6 +573,16 @@ async function drawList() {
     ctx.fillStyle = '#868e96'; ctx.font = `400 24px ${font}`;
     ctx.fillText(it.id + (it.unit ? `・${it.unit}入` : '') + (it.unavailable ? '・查無／下架' : ''), cols.name, y + 16 + r.lines.length * 40);
 
+    // 國際條碼：畫在列的中間，高度不超過原本的列高
+    if (eanOk(it.id)) {
+      const bits = eanBits(it.id), bw = bits.length * BC.mod, bx = BC.x + (BC.w - bw) / 2;
+      const bh = Math.min(62, r.h - 40), by = y + (r.h - bh - 22) / 2;
+      ctx.fillStyle = '#000000';
+      for (let k = 0; k < bits.length; k++) if (bits[k] === '1') ctx.fillRect(bx + k * BC.mod, by, BC.mod, bh);
+      ctx.font = `400 18px monospace`; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+      ctx.fillText(it.id, BC.x + BC.w / 2, by + bh + 2);
+      ctx.textAlign = 'left';
+    }
     // 備註：促銷 + 請勿更換，最多兩個標籤上下疊
     const chips = [];
     if (it.promo) chips.push([PROMO[it.promo], it.promo === 'bogo' ? '#f08c00' : '#7048e8']);
