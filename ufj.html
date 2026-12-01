@@ -23,6 +23,8 @@ header button.gear{background:none;border:0;color:#fff;font-size:20px;padding:0 
 .tabs button.on{color:var(--brand);border-color:var(--brand);font-weight:700}
 main{padding:12px 16px}
 .status{color:var(--muted);font-size:13px;margin:4px 0 10px}
+.noimg main img{display:none}
+.notice{margin-top:8px;background:#FFF3CD;color:#6b4300;border-radius:10px;padding:8px 12px;font-size:13px;line-height:1.5;font-weight:600}
 .tags{display:flex;gap:8px;margin-top:8px;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}.tags::-webkit-scrollbar{display:none}.tags button{flex:none;white-space:nowrap}
 .tags button{border:1.5px solid rgba(255,255,255,.85);background:rgba(255,255,255,.12);color:#fff;border-radius:16px;padding:5px 12px;font-size:14px;font-weight:700}
 .tags button.on{background:#fff;color:var(--brand)}
@@ -85,6 +87,7 @@ dialog .btns button.primary{background:var(--brand);color:#fff}
     <button>搜尋</button>
   </form>
   <div class="tags"><button type="button" data-tag="bogo">買一送一</button><button type="button" data-tag="half">第二件五折</button><span id="hotTags"></span></div>
+  <div class="notice" id="catNotice" hidden>⚠ 線上購物網站維修期間暫時使用，無商品照片及此價格可能已變更，實際價格以現場結帳為準</div>
 </header>
 <nav class="tabs">
   <button id="tSearch" class="on">搜尋結果</button>
@@ -245,7 +248,11 @@ document.querySelector('.tags').addEventListener('click', e => {
 function showHotTags(tags) {
   $('hotTags').innerHTML = (tags || []).map(t => `<button type="button" data-q="${esc(t)}">${esc(t)}</button>`).join('');
 }
+// 線上購物維修期間：用賣場條碼單當資料庫（沒有照片、促銷）。恢復線上購物時改成 false
+const CATALOG_MODE = true;
+if (CATALOG_MODE) { document.querySelector('.tags').style.display = 'none'; $('catNotice').hidden = false; document.body.classList.add('noimg'); }
 (function loadHotTags() {
+  if (CATALOG_MODE) return;
   let c = null;
   try { c = JSON.parse(localStorage.getItem('hotTags') || 'null'); } catch (e) {}
   showHotTags(c ? c.tags : ['火鍋', '暖暖包', '暖爐']);           // 先顯示上次的，沒有就用預設
