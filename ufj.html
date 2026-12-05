@@ -240,7 +240,7 @@ async function catInit() {
 function catReady() {
   try {
     const q = $('q').value.trim();
-    if (q && !curDept) $('sf').requestSubmit ? $('sf').requestSubmit() : $('sf').onsubmit(new Event('submit'));
+    if (CATALOG_MODE && q && !curDept) $('sf').requestSubmit ? $('sf').requestSubmit() : $('sf').onsubmit(new Event('submit'));
   } catch (e) {}
 }
 function catItem(r) {
@@ -328,9 +328,9 @@ function histDel(id) {
 }
 function histItems() {
   const h = store.get('hist', {});
-  return Object.values(h).filter(o => !noSale(o.base, o.name)).sort((a, b) => (b.n - a.n) || (b.t - a.t)).map(o => {
+  return Object.values(h).filter(o => !noSale(o.base, o.name) && (CATALOG_MODE || o.img)).sort((a, b) => (b.n - a.n) || (b.t - a.t)).map(o => {
     const i = CAT && CAT.byId[o.id];
-    if (!CATALOG_MODE && o.img) return Object.assign({ list: null, promo: '', excluded: false }, o, i != null ? { price: CAT.rows[i][2] } : {});
+    if (!CATALOG_MODE) return Object.assign({ list: null, promo: '', excluded: false }, o);
     return i != null ? catItem(CAT.rows[i]) : Object.assign({ list: null, promo: '', excluded: false }, o);
   });
 }
@@ -383,7 +383,7 @@ let typeTimer = null;
 $('q').addEventListener('input', () => {
   clearTimeout(typeTimer);
   const q = $('q').value.trim();
-  if (CAT) { if (q) typeTimer = setTimeout(() => $('sf').requestSubmit ? $('sf').requestSubmit() : $('sf').onsubmit(new Event('submit')), CATALOG_MODE ? 250 : 600); return; }  // 邊打邊出結果
+  if (CATALOG_MODE && CAT) { if (q) typeTimer = setTimeout(() => $('sf').requestSubmit ? $('sf').requestSubmit() : $('sf').onsubmit(new Event('submit')), 250); return; }  // 邊打邊出結果
   if (q.length >= 2) typeTimer = setTimeout(() => searchCached(q).catch(() => {}), 700);
 });
 
@@ -418,7 +418,7 @@ $('sf').onsubmit = async e => {
   e.preventDefault();
   const q = $('q').value.trim(); if (!q) return;
   const tagMore = [...document.querySelectorAll('.tags button')].some(b => b.dataset.q === q && b.dataset.more);
-  if (!tagMore && localFirst(q)) {
+  if (false && !tagMore && localFirst(q)) {                       // 已停用：線上模式只顯示線上購物結果（每項都有照片）
     lastQ = q; histView = false; deptBtn(''); setTab('search'); rFilter = '';
     document.querySelectorAll('.tags button').forEach(b => b.classList.toggle('on', b.dataset.q === q));
     const local = results;
@@ -498,11 +498,51 @@ let curDept = '';
 function deptOf(r) { return String(r[4] || '').slice(0, 2); }   // r[4]＝Fullcode 去掉最後兩碼
 function deptBtn(code) {
   curDept = code || '';
+  if (!curDept) { catPath = ''; catMore = false; }
   const b = document.querySelector('.tags button[data-dept]'); if (!b) return;
   b.textContent = curDept ? '☰ ' + DEPT_NAME[curDept] : '☰ 分類';
   b.classList.toggle('on', !!curDept);
 }
+/* ===== 線上模式的分類：用萬家福線上購物「全站商品分類」選單 ===== */
+var ONCATS = null, catPath = '', catName = '', catPage = 0, catMore = false;
+async function openOnlineCats() {
+  if (!ONCATS) {
+    try { const c = JSON.parse(localStorage.getItem('onCats') || 'null'); if (c && Date.now() - c.t < 86400000) ONCATS = c.cats; } catch (e) {}
+  }
+  if (!ONCATS) {
+    toast('分類載入中…');
+    try {
+      const j = await api({ action: 'cats' });
+      ONCATS = j.cats || [];
+      try { localStorage.setItem('onCats', JSON.stringify({ t: Date.now(), cats: ONCATS })); } catch (e) {}
+    } catch (err) { toast('⚠ ' + err.message); return; }
+  }
+  $('deptBody').innerHTML = ONCATS.map(c => `<h3>${esc(c.name)}</h3><div class="chips">` +
+    (c.subs && c.subs.length ? c.subs : [c]).map(sc => `<button type="button" data-p="${esc(sc.path)}" data-n="${esc(sc.name)}" class="${sc.path === catPath ? 'on' : ''}">${esc(sc.name)}</button>`).join('') +
+    `</div>`).join('') || '<p>目前讀不到線上購物的分類</p>';
+  $('dlgDept').showModal();
+}
+async function browseOnlineCat(path, name, more) {
+  if (!more) {
+    histView = false; setTab('search'); catPath = path; catName = name; catPage = 0; catMore = false;
+    document.querySelectorAll('.tags button').forEach(b => b.classList.remove('on'));
+    const b = document.querySelector('.tags button[data-dept]'); if (b) { b.textContent = '☰ ' + name; b.classList.add('on'); }
+    $('q').value = ''; rFilter = ''; results = []; resultInfo = `${esc(name)}載入中…`; render(); window.scrollTo(0, 0);
+  } else { catPage++; catMore = false; resultInfo = `${esc(name)}載入更多中…`; render(); }
+  try {
+    const j = await api({ action: 'cat', path, page: catPage });
+    if (catPath !== path) return;
+    const seen = {}; results.forEach(it => { seen[it.id] = 1; });
+    (j.items || []).forEach(it => { if (!seen[it.id]) { seen[it.id] = 1; results.push(it); } });
+    catMore = !!j.more;
+    resultInfo = results.length ? `${esc(name)}共 ${results.length} 項` + (catMore ? '（往下滑可載入更多）' : '') : `目前沒有${esc(name)}商品`;
+    results.forEach(it => { if (list[it.id]) { list[it.id].promo = it.promo || ''; updateFromFresh(list[it.id], it.price); } });
+    save();
+  } catch (err) { resultInfo = '⚠ ' + esc(err.message); }
+  render();
+}
 function openDept() {
+  if (!CATALOG_MODE) { openOnlineCats(); return; }
   if (!CAT) { toast('商品資料載入中，請稍後再試'); return; }
   const cnt = {};
   CAT.rows.forEach(r => { if (!/^2\d{12}$/.test(r[0])) { const d = deptOf(r); cnt[d] = (cnt[d] || 0) + 1; } });
@@ -514,6 +554,8 @@ function openDept() {
   $('dlgDept').showModal();
 }
 $('deptBody').addEventListener('click', e => {
+  const p = e.target.closest('button[data-p]');
+  if (p) { $('dlgDept').close(); browseOnlineCat(p.dataset.p, p.dataset.n); return; }
   const b = e.target.closest('button[data-d]'); if (!b) return;
   $('dlgDept').close(); browseDept(b.dataset.d);
 });
@@ -542,7 +584,6 @@ if (!CATALOG_MODE) {
   // 線上模式：分類、我買過、買一送一、第二件五折、熱門關鍵字、常用分類標籤
   const tg = document.querySelector('.tags');
   tg.insertAdjacentHTML('afterbegin', '<button type="button" data-dept="1">☰ 分類</button><button type="button" data-cat="我買過">★ 我買過</button>');
-  tg.insertAdjacentHTML('beforeend', CAT_TAGS.map(t => `<button type="button" data-cat="${t.label}">${t.label}</button>`).join(''));
 }
 (function loadHotTags() {
   if (CATALOG_MODE) return;
@@ -708,6 +749,7 @@ function render() {
     if (histView && results.length) h += `<div class="tools"><button data-a="hclear">清除全部購買紀錄</button></div>`;
     if (results.length > 20) h += `<input class="rfilter" id="rfilter" type="search" placeholder="🔍 在這 ${results.length} 項裡找，例如：洗衣、餅乾" value="${esc(rFilter)}">`;
     h += `<div id="rlist">${filteredCards()}</div>`;
+    if (catMore && catPath && !histView) h += `<div class="tools" style="justify-content:center"><button data-a="catmore">載入更多${esc(catName)}</button></div>`;
   } else {
     const ts = store.get('listTs', 0);
     h += `<div class="tools"><button data-a="refresh">↻ 更新價格</button><button data-a="clear">清空清單</button></div>`;
@@ -727,6 +769,7 @@ function renderBar() {
 $('main').addEventListener('click', e => {
   const b = e.target.closest('[data-a]'); if (!b || b.dataset.a === 'nosub') return;
   const id = b.dataset.id, a = b.dataset.a;
+  if (a === 'catmore') { browseOnlineCat(catPath, catName, true); return; }
   const row = b.closest('.row'); const inp = row && row.querySelector('input');
   if (a === 'minus' || a === 'plus') {
     const v = Math.max(1, (parseInt(inp.value, 10) || 1) + (a === 'plus' ? 1 : -1));
