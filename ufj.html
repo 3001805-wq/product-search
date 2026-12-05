@@ -188,8 +188,8 @@ function save() { store.set('list', list); renderBar(); }
 
 async function api(params) {
   // 極速模式：商品資料已存在手機裡 → 搜尋、更新價格都在手機上算，不用等伺服器
-  if (CAT && params.action === 'search') return catSearch(params.q);
-  if (CAT && params.action === 'prices') return catPrices(String(params.ids).split(','));
+  if (CATALOG_MODE && CAT && params.action === 'search') return catSearch(params.q);
+  if (CATALOG_MODE && CAT && params.action === 'prices') return catPrices(String(params.ids).split(','));
   const r = await fetch(gas + '?' + new URLSearchParams(params));
   const j = await r.json();
   if (!j.ok) throw new Error(j.error || '讀取失敗');
@@ -219,11 +219,12 @@ function catUse(d) {
   d.rows = d.rows.filter(r => !noSale(r[4], r[1]));
   const byId = {};
   d.rows.forEach((r, i) => { byId[r[0]] = i; });
-  CAT = { ver: d.ver, rows: d.rows, low: d.rows.map(r => r[1].toLowerCase()), byId };
+  const byFull = {};                 // 條碼單 Fullcode＝線上購物的商品貨號
+  d.rows.forEach((r, i) => { if (r[4]) byFull[r[4] + String(r[3]).padStart(2, '0')] = i; });
+  CAT = { ver: d.ver, rows: d.rows, low: d.rows.map(r => r[1].toLowerCase()), byId, byFull };
 }
 async function catInit() {
-  if (!CATALOG_MODE) return;
-  try { catUse(await idb('readonly', st => st.get('cat'))); } catch (e) {}
+  try { catUse(await idb('readonly', st => st.get('cat'))); if (CAT) catReady(); } catch (e) {}
   try {
     const v = await (await fetch(gas + '?action=catver')).json();
     if (!v.ok || (CAT && CAT.ver === v.ver)) return;
@@ -231,7 +232,15 @@ async function catInit() {
     if (!d.ok) return;
     catUse(d);
     Object.keys(sessionStorage).forEach(k => { if (k.startsWith('sr:')) sessionStorage.removeItem(k); });
+    catReady();
     try { await idb('readwrite', st => st.put({ ver: d.ver, rows: d.rows }, 'cat')); } catch (e) {}
+  } catch (e) {}
+}
+// 商品資料準備好時：如果客人剛剛搜過（當時資料還沒下載完），自動用手機上的資料再搜一次
+function catReady() {
+  try {
+    const q = $('q').value.trim();
+    if (q && !curDept) $('sf').requestSubmit ? $('sf').requestSubmit() : $('sf').onsubmit(new Event('submit'));
   } catch (e) {}
 }
 function catItem(r) {
@@ -321,6 +330,7 @@ function histItems() {
   const h = store.get('hist', {});
   return Object.values(h).filter(o => !noSale(o.base, o.name)).sort((a, b) => (b.n - a.n) || (b.t - a.t)).map(o => {
     const i = CAT && CAT.byId[o.id];
+    if (!CATALOG_MODE && o.img) return Object.assign({ list: null, promo: '', excluded: false }, o, i != null ? { price: CAT.rows[i][2] } : {});
     return i != null ? catItem(CAT.rows[i]) : Object.assign({ list: null, promo: '', excluded: false }, o);
   });
 }
@@ -356,6 +366,7 @@ function catPrices(ids) {
 const SEARCH_TTL = 20 * 60 * 1000;
 const pendingSearch = {};
 function searchCached(q) {
+  if (CATALOG_MODE && CAT) return Promise.resolve(catSearch(q));   // 資料已在手機：直接查，不用舊的暫存結果
   const key = 'sr:' + q;
   try {
     const hit = JSON.parse(sessionStorage.getItem(key) || 'null');
@@ -372,13 +383,56 @@ let typeTimer = null;
 $('q').addEventListener('input', () => {
   clearTimeout(typeTimer);
   const q = $('q').value.trim();
-  if (CAT) { if (q) typeTimer = setTimeout(() => $('sf').requestSubmit ? $('sf').requestSubmit() : $('sf').onsubmit(new Event('submit')), 250); return; }  // 邊打邊出結果
+  if (CAT) { if (q) typeTimer = setTimeout(() => $('sf').requestSubmit ? $('sf').requestSubmit() : $('sf').onsubmit(new Event('submit')), CATALOG_MODE ? 250 : 600); return; }  // 邊打邊出結果
   if (q.length >= 2) typeTimer = setTimeout(() => searchCached(q).catch(() => {}), 700);
 });
+
+/* 線上模式也很快：先用手機上的條碼單資料立刻顯示，再用線上購物的照片、價格、促銷補上（順序不跳動） */
+function localFirst(q) {
+  if (CATALOG_MODE || !CAT) return false;
+  const j = catSearch(q);
+  if (!j.count) return false;
+  results = j.items; resultInfo = '正在載入照片和線上價格…'; render();
+  return true;
+}
+function mergeOnline(local, online) {
+  const byId = {}, byBc = {};
+  online.forEach(o => {
+    byId[o.id] = o;
+    const fi = CAT && CAT.byFull[o.id];                          // 用貨號精準對應
+    if (fi != null) byBc[CAT.rows[fi][0]] = o;
+    const b = bcOf(o); if (b && !byBc[b]) byBc[b] = o;
+  });
+  const used = {};
+  const out = local.map(it => {
+    const o = byId[it.id] || byBc[it.id];
+    if (!o) return it;
+    used[o.id] = 1;
+    return Object.assign({}, o, { bc: bcOf(it) || bcOf(o) });
+  });
+  online.forEach(o => { if (!used[o.id]) out.push(o); });
+  return out;
+}
 
 $('sf').onsubmit = async e => {
   e.preventDefault();
   const q = $('q').value.trim(); if (!q) return;
+  const tagMore = [...document.querySelectorAll('.tags button')].some(b => b.dataset.q === q && b.dataset.more);
+  if (!tagMore && localFirst(q)) {
+    lastQ = q; histView = false; deptBtn(''); setTab('search'); rFilter = '';
+    document.querySelectorAll('.tags button').forEach(b => b.classList.toggle('on', b.dataset.q === q));
+    const local = results;
+    try {
+      const j = await searchCached(q);
+      if (lastQ !== q || $('q').value.trim() !== q) return;          // 客人已經改搜別的
+      results = mergeOnline(local, j.items || []);
+      resultInfo = '';
+      results.forEach(it => { if (list[it.id]) { list[it.id].promo = it.promo || ''; updateFromFresh(list[it.id], it.price); } });
+      save();
+    } catch (err) { if (lastQ === q) resultInfo = '⚠ 線上價格暫時讀不到，先顯示賣場條碼單價格'; }
+    if (lastQ === q) render();
+    return;
+  }
   lastQ = q; histView = false; deptBtn(''); setTab('search');
   document.querySelectorAll('.tags button').forEach(b => b.classList.toggle('on', b.dataset.q === q));
   resultInfo = '搜尋中…'; results = []; rFilter = ''; render();
@@ -396,7 +450,7 @@ $('sf').onsubmit = async e => {
     } else {
       const j = await searchCached(q);
       results = j.items;
-      resultInfo = j.count ? '' : `找不到「${esc(q)}」相關商品`;
+      resultInfo = j.count ? '' : (CAT || !CATALOG_MODE ? `找不到「${esc(q)}」相關商品` : `商品資料下載中，下載完成會自動重新搜尋「${esc(q)}」…`);
     }
     results.forEach(it => { if (list[it.id]) { list[it.id].promo = it.promo || ''; updateFromFresh(list[it.id], it.price); } });
     save();
@@ -427,8 +481,9 @@ document.querySelector('.tags').addEventListener('click', e => {
   if (b.dataset.q) { $('q').value = b.dataset.q; $('sf').requestSubmit ? $('sf').requestSubmit() : $('sf').onsubmit(new Event('submit')); }
   else browsePromo(b.dataset.tag);
 });
+const HOT_HIDE = ['暖暖包', '暖爐'];                           // 不要顯示的熱門標籤
 function showHotTags(tags) {
-  $('hotTags').innerHTML = (tags || []).map(t => `<button type="button" data-q="${esc(t)}">${esc(t)}</button>`).join('');
+  $('hotTags').innerHTML = (tags || []).filter(t => !HOT_HIDE.some(h => String(t).indexOf(h) >= 0)).map(t => `<button type="button" data-q="${esc(t)}">${esc(t)}</button>`).join('');
 }
 /* ===== 部門分類：Fullcode 前兩碼＝部門代號 ===== */
 const DEPTS = [   // 名稱用客人看得懂的說法（10 軟性雜貨、11 清潔保健…）
@@ -477,17 +532,23 @@ function browseDept(code) {
 }
 
 // 線上購物維修期間：用賣場條碼單當資料庫（沒有照片、促銷）。恢復線上購物時改成 false
-const CATALOG_MODE = true;
+const CATALOG_MODE = false;
 catInit();
 if (CATALOG_MODE) {
   document.querySelector('.tags').innerHTML = '<button type="button" data-dept="1">☰ 分類</button>' + ['我買過'].concat(CAT_TAGS.map(t => t.label))
     .map(l => `<button type="button" data-cat="${l}">${l === '我買過' ? '★ ' + l : l}</button>`).join('');
  $('catNotice').hidden = false; document.body.classList.add('noimg'); }
+if (!CATALOG_MODE) {
+  // 線上模式：分類、我買過、買一送一、第二件五折、熱門關鍵字、常用分類標籤
+  const tg = document.querySelector('.tags');
+  tg.insertAdjacentHTML('afterbegin', '<button type="button" data-dept="1">☰ 分類</button><button type="button" data-cat="我買過">★ 我買過</button>');
+  tg.insertAdjacentHTML('beforeend', CAT_TAGS.map(t => `<button type="button" data-cat="${t.label}">${t.label}</button>`).join(''));
+}
 (function loadHotTags() {
   if (CATALOG_MODE) return;
   let c = null;
   try { c = JSON.parse(localStorage.getItem('hotTags') || 'null'); } catch (e) {}
-  showHotTags(c ? c.tags : ['火鍋', '暖暖包', '暖爐']);           // 先顯示上次的，沒有就用預設
+  showHotTags(c ? c.tags : ['火鍋']);           // 先顯示上次的，沒有就用預設
   if (c && Date.now() - c.t < 12 * 3600 * 1000) return;           // 12 小時內不重抓
   api({ action: 'hottags' }).then(j => {
     if (!j.tags || !j.tags.length) return;
@@ -525,7 +586,7 @@ async function refreshPrices(silent) {
 /* 清單操作 */
 function addItem(it, qty) {
   if (list[it.id]) list[it.id].qty += qty;
-  else list[it.id] = { id: it.id, name: it.name, img: it.img, unit: it.unit, url: it.url, price: it.price, prev: null, qty, ts: Date.now(), noSub: !!pendingNoSub[it.id], promo: it.promo || '' };
+  else list[it.id] = { id: it.id, name: it.name, img: it.img, unit: it.unit, url: it.url, price: it.price, prev: null, qty, ts: Date.now(), noSub: !!pendingNoSub[it.id], promo: it.promo || '', bc: bcOf(it) };
   histAdd(it);
   save(); render(); toast('已加入清單');
 }
@@ -582,8 +643,27 @@ function eanSvg(c) {
   for (let i = 0; i < bits.length; i++) if (bits[i] === '1') rects += `<rect x="${i + q}" y="0" width="1" height="${h}"/>`;
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h + 12}" shape-rendering="crispEdges"><rect width="${w}" height="${h + 12}" fill="#fff"/><g fill="#000">${rects}</g><text x="${w / 2}" y="${h + 10}" font-size="10" text-anchor="middle" font-family="monospace" fill="#000">${c}</text></svg>`;
 }
+/* 條碼：線上商品編號就是國際條碼就直接用；不是的話用「品名」到條碼單資料庫找 */
+let BYNAME = null;
+const normName = n => String(n || '').toLowerCase().replace(/（\d+入）$/, '').replace(/[\s　·・\-_/()（）\[\]【】]/g, '');
+function bcOf(it) {
+  if (!it) return '';
+  if (it.bc && eanOk(it.bc)) return it.bc;
+  const id = String(it.id || '');
+  if (eanOk(id)) return id;
+  if (/^\d{12}$/.test(id) && eanOk('0' + id)) return '0' + id;
+  if (!CAT) return '';
+  const fi = CAT.byFull[id];                                     // 線上貨號＝Fullcode → 條碼單上的條碼
+  if (fi != null && eanOk(CAT.rows[fi][0])) return CAT.rows[fi][0];
+  if (!BYNAME || BYNAME.ver !== CAT.ver) {
+    BYNAME = { ver: CAT.ver, m: {} };
+    CAT.rows.forEach(r => { if (eanOk(r[0]) && r[3] === 1) { const k = normName(r[1]); if (!(k in BYNAME.m)) BYNAME.m[k] = r[0]; } });
+  }
+  return BYNAME.m[normName(it.name)] || '';
+}
 function showBarcode(id) {
   const it = list[id] || results.find(x => x.id === id) || { name: '' };
+  id = bcOf(it) || id;
   const div = document.createElement('div');
   div.className = 'bcbig';
   div.innerHTML = `<div class="box"><div class="n">${esc(it.name)}</div>${eanSvg(id)}</div><div class="c">點一下關閉</div>`;
@@ -604,7 +684,7 @@ function card(it, inList) {
     <div class="info">
       <div class="name">${esc(it.name)}</div>
       <div class="meta">${it.unit ? esc(it.unit) + '入・' : ''}${esc(it.id)}${it.unavailable ? '・<b style="color:var(--up)">查無／下架</b>' : ''}${histView && !inList ? ` <button class="del" data-a="hdel" data-id="${esc(it.id)}">刪除紀錄</button>` : ''}</div>
-      ${inList && eanOk(it.id) ? `<span class="bc" data-a="bc" data-id="${esc(it.id)}">${eanSvg(it.id)}</span>` : ''}
+      ${inList && bcOf(it) ? `<span class="bc" data-a="bc" data-id="${esc(it.id)}">${eanSvg(bcOf(it))}</span>` : ''}
       <div class="price"><b>${money(it.price)}</b>${it.list ? `<s>${money(it.list)}</s>` : ''}${it.promo ? `<span class="badge ${it.promo}">${PROMO[it.promo]}</span>` : ''}${chg}</div>
       ${promoHint(inList ? it : it, inList)}
       <div class="row">${right}</div>
@@ -745,7 +825,7 @@ async function drawList() {
   const rows = items.map(it => {
     ctx.font = `600 30px ${font}`;
     // 有國際條碼的商品，品名寬度讓出條碼的位置
-    const lines = wrapLines(ctx, it.name, (eanOk(it.id) ? BC.x - 12 : cols.note - 70) - cols.name);
+    const lines = wrapLines(ctx, it.name, (bcOf(it) ? BC.x - 12 : cols.note - 70) - cols.name);
     return { it, lines, h: Math.max(lines.length * 40 + 52, 104) };
   });
   const headerH = 300, tableHead = 64, footH = 150;
@@ -805,13 +885,14 @@ async function drawList() {
     ctx.fillText(it.id + (it.unit ? `・${it.unit}入` : '') + (it.unavailable ? '・查無／下架' : ''), cols.name, y + 16 + r.lines.length * 40);
 
     // 國際條碼：畫在列的中間，高度不超過原本的列高
-    if (eanOk(it.id)) {
-      const bits = eanBits(it.id), bw = bits.length * BC.mod, bx = BC.x + (BC.w - bw) / 2;
+    const bc = bcOf(it);
+    if (bc) {
+      const bits = eanBits(bc), bw = bits.length * BC.mod, bx = BC.x + (BC.w - bw) / 2;
       const bh = Math.min(62, r.h - 40), by = y + (r.h - bh - 22) / 2;
       ctx.fillStyle = '#000000';
       for (let k = 0; k < bits.length; k++) if (bits[k] === '1') ctx.fillRect(bx + k * BC.mod, by, BC.mod, bh);
       ctx.font = `400 18px monospace`; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-      ctx.fillText(it.id, BC.x + BC.w / 2, by + bh + 2);
+      ctx.fillText(bc, BC.x + BC.w / 2, by + bh + 2);
       ctx.textAlign = 'left';
     }
     // 備註：促銷 + 請勿更換，最多兩個標籤上下疊
